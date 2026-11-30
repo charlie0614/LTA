@@ -58,13 +58,17 @@ best_model_params = LTA.get_model_params(estimation_output, type="best_fitted")
 # the ensemble is computed once, saved (reused by evaluations/compare_transition_uncertainty.jl) and passed on
 select_function=LTA.select_params
 
+# kept_sim_props: proportions of the seed-1 simulation of every kept set, so the plot needs no new simulations
 kept_file = "outputs/" * sim_no * "/results/estimates/kept_params_" * string(nameof(select_function)) * ".jld2"
 if isfile(kept_file)
-    kept_params = load(kept_file, "kept_params")
+    saved = load(kept_file)
+    kept_params = saved["kept_params"]
+    kept_sim_props = get(saved, "kept_sim_props", nothing)   # older files: simulate again in the plot
 else
     println("Selecting parameters")
-    kept_params = LTA.get_ensemble_params(estimation_output; T=5, select_function=select_function)
-    save(kept_file, "kept_params", kept_params)
+    ensemble = LTA.get_ensemble_params(estimation_output; T=5, select_function=select_function)
+    kept_params, kept_sim_props = ensemble.params, ensemble.sim_props
+    save(kept_file, "kept_params", kept_params, "kept_sim_props", kept_sim_props)
 end
 
 if !isempty(symptoms_list_ordinal)
@@ -78,7 +82,7 @@ if !isempty(symptoms_list_ordinal)
     LTA.savefig_auto(fig_ord_time, "outputs/" * sim_no * "/results/plots/compare_est_2_data_ordinal.png")
 
     fig = LTA.ensemble_uq_monthly_return_traces(estimation_output; T=5, symptom_names=symptoms_list_ordinal,
-        observation_type="ordinal", kept_params=kept_params)
+        observation_type="ordinal", kept_params=kept_params, kept_sim_props=kept_sim_props)
     LTA.savefig_auto(fig, "outputs/" * sim_no * "/results/plots/ensemble_uq_ordinal.png")
 end
 

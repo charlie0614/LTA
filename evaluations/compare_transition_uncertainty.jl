@@ -33,8 +33,9 @@ function transition_stats(n_states, run)
     if isfile(kept_file)
         kept = load(kept_file, "kept_params")
     else
-        kept = LTA.get_ensemble_params(est_output; T=5, select_function=select_function)
-        save(kept_file, "kept_params", kept)
+        ensemble = LTA.get_ensemble_params(est_output; T=5, select_function=select_function)
+        kept = ensemble.params
+        save(kept_file, "kept_params", kept, "kept_sim_props", ensemble.sim_props)
     end
     stats = LTA.ensemble_uq_transition_stats(est_output; kept_params=kept)
     return stats, LTA.get_model_params(est_output, type="best_fitted")

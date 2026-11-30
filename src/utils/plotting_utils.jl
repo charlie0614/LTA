@@ -1674,13 +1674,24 @@ function ensemble_uq_monthly(
 
 end
 
+# Ordinal category proportions (symptoms × visits × categories) of a simulation, as plotted in
+# ensemble_uq_monthly_return_traces. Kept during the selection for the seed-1 simulation, so the
+# plot does not have to simulate every kept parameter set again. nothing without ordinal data.
+function ensemble_sim_props(est_output::EstimationOutput, sim::SimulationOutput)
+    obs = sim.observations.ordinal_observations
+    size(obs, 3) == 0 && return nothing
+    return get_ordinal_proportions(obs, est_output.sim_output.sim_params.sim_hyper.n_obs_tup.ordinal_categories)
+end
+
 function select_params(model_params,
     est_output::EstimationOutput;
     T::Integer=5)
     kept_params = []
+    kept_sim_props = []
     for multistart in 1:length(model_params)
         for params in model_params[multistart]
             x = 0
+            sim_props = nothing
             lkl_obs = lkl_func(; model_params=params, sim_output=est_output.sim_output)
             for seed in 1:100
                 estimated_sim_output = run_simulation_from_model_params(
@@ -1689,6 +1700,7 @@ function select_params(model_params,
                     T=T,
                     model_params=params
                 )
+                seed == 1 && (sim_props = ensemble_sim_props(est_output, estimated_sim_output))
                 lkl = lkl_func(; model_params=params, sim_output=estimated_sim_output)
                 if lkl > lkl_obs
                     x += 1
@@ -1697,10 +1709,11 @@ function select_params(model_params,
             p = (1 + x) / 101
             if p > 0.05
                 push!(kept_params, params)
+                push!(kept_sim_props, sim_props)
             end
         end
     end
-    return kept_params
+    return (params=kept_params, sim_props=kept_sim_props)
 end
 
 # Same as select_params, but the simulated data get the missingness pattern of the observed
@@ -1711,9 +1724,11 @@ function select_params_with_missingness(model_params,
     T::Integer=5)
     observed = est_output.sim_output.observations
     kept_params = []
+    kept_sim_props = []
     for multistart in 1:length(model_params)
         for params in model_params[multistart]
             x = 0
+            sim_props = nothing
             lkl_obs = lkl_func(; model_params=params, sim_output=est_output.sim_output)
             for seed in 1:100
                 sim = run_simulation_from_model_params(
@@ -1722,6 +1737,8 @@ function select_params_with_missingness(model_params,
                     T=T,
                     model_params=params
                 )
+                # the plot shows the seed-1 simulation of every kept set (unmasked)
+                seed == 1 && (sim_props = ensemble_sim_props(est_output, sim))
                 masked_observations = (; (key => ifelse.(observed[key] .== -1, -1, sim.observations[key])
                                           for key in keys(sim.observations))...)
                 masked_sim = SimulationOutput(sim_params=sim.sim_params, simulation_seed=seed,
@@ -1734,15 +1751,18 @@ function select_params_with_missingness(model_params,
             p = (1 + x) / 101
             if p > 0.05
                 push!(kept_params, params)
+                push!(kept_sim_props, sim_props)
             end
         end
     end
-    return kept_params
+    return (params=kept_params, sim_props=kept_sim_props)
 end
 
 # Ensemble for the uncertainty quantification: all parameter sets along the optimiser paths
 # of all starts that pass select_function. This is the expensive part, so compute it once and
 # pass it as kept_params to ensemble_uq_monthly_return_traces and ensemble_uq_transition_stats.
+# Returns (params, sim_props): the kept parameter sets and the proportions of their seed-1
+# simulation (pass as kept_sim_props to ensemble_uq_monthly_return_traces).
 function get_ensemble_params(
     est_output::EstimationOutput;
     T::Integer=5,
@@ -1758,21 +1778,17 @@ function get_ensemble_params(
         start_chunks_idx = Iterators.partition(1:n_starts, 1)
     end
 
-    kept_params_list = []
     kept_params_tasks = map(start_chunks_idx) do chunk_idx
         Threads.@spawn select_function(all_params[chunk_idx], est_output; T=T)
     end
-    kept_params = fetch.(kept_params_tasks)
+    kept = fetch.(kept_params_tasks)
 
-    for i in kept_params
-        for j in i
-            push!(kept_params_list, j)
-        end
-    end
+    kept_params_list = reduce(vcat, [k.params for k in kept])
+    kept_sim_props = reduce(vcat, [k.sim_props for k in kept])
     println("Ensemble UQ (", select_function, "): kept ", length(kept_params_list), " of ",
         sum(length.(all_params)), " parameter sets")
 
-    return kept_params_list
+    return (params=kept_params_list, sim_props=kept_sim_props)
 end
 
 
@@ -1784,16 +1800,22 @@ function ensemble_uq_monthly_return_traces(
     category_labels::Union{Nothing,Vector{<:AbstractString}}=nothing,
     quantile::Float64=0.05,
     select_function=select_params,   # or select_params_with_missingness
-    kept_params=nothing              # output of get_ensemble_params; skips the selection
+    kept_params=nothing,             # get_ensemble_params(...).params; skips the selection
+    kept_sim_props=nothing           # get_ensemble_params(...).sim_props; skips the simulations (ordinal)
 )
-    kept_params_list = isnothing(kept_params) ?
-                       get_ensemble_params(est_output; T=T, select_function=select_function) : kept_params
+    if isnothing(kept_params)
+        ensemble = get_ensemble_params(est_output; T=T, select_function=select_function)
+        kept_params_list, kept_sim_props = ensemble.params, ensemble.sim_props
+    else
+        kept_params_list = kept_params
+    end
 
     # ordinal: J lines per symptom, so work on the S × T × J proportions directly
     if observation_type == "ordinal"
         J = est_output.sim_output.sim_params.sim_hyper.n_obs_tup.ordinal_categories
         true_props = get_ordinal_proportions(est_output.sim_output.observations.ordinal_observations, J)
-        sim_props = [get_ordinal_proportions(
+        # proportions of the seed-1 simulations from the selection, otherwise simulate again
+        sim_props = !isnothing(kept_sim_props) ? kept_sim_props : [get_ordinal_proportions(
             run_simulation_from_model_params(
                 est_output;
                 simulation_seed=1,
@@ -2221,10 +2243,10 @@ function ensemble_uq_transition_stats(
     T::Integer=5,
     quantile::Float64=0.05,
     select_function=select_params,   # or select_params_with_missingness
-    kept_params=nothing              # output of get_ensemble_params; skips the selection
+    kept_params=nothing              # get_ensemble_params(...).params; skips the selection
 )
     kept_params_list = isnothing(kept_params) ?
-                       get_ensemble_params(est_output; T=T, select_function=select_function) : kept_params
+                       get_ensemble_params(est_output; T=T, select_function=select_function).params : kept_params
     sim_output, sim_params, sim_hyper = unpack(est_output)
 
     covariate_idx = convert_covariate_2_df_indices(sim_params.covariate_mat_headers, sim_hyper.covariate_tup)
