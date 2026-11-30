@@ -49,7 +49,8 @@ symptom_cluster_list = ["fatigue", "exercise_intolerance", "joint_muscle_pain", 
 # "shortness_of_breath",
 # "sleep_disorder",
 # "vertigo"]
-symptoms_list_binary = []
+symptoms_list_binary = String[]
+# symptoms_list_ordinal = String[]
 symptoms_list_ordinal = ["abdomen_pain",
     "arrhythmia",
     "back_pain",

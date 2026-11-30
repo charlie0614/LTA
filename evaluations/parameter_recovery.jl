@@ -43,8 +43,14 @@ save(rec_dir * "/simulation/sim_output.jld2", "sim_output", sim_output)
 
 ######### ESTIMATION ##########
 
-estimation_output = LTA.run_estimation(sim_output; est_seed=1, meth="BFGS", n_starts=10, iterations=500)
-save(rec_dir * "/results/estimates/est_output.jld2", "estimation_output", estimation_output)
+est_file = rec_dir * "/results/estimates/est_output.jld2"
+if isfile(est_file)
+    estimation_output = load(est_file, "estimation_output")
+else
+    estimation_output = LTA.run_estimation(sim_output; est_seed=1, meth="BFGS", n_starts=20, iterations=500)
+    save(rec_dir * "/results/estimates/est_output.jld2", "estimation_output", estimation_output)
+end
+
 est_params = LTA.get_model_params(estimation_output, type="best_fitted")
 
 # the best fitted NLL should be <= the NLL at the true parameters

@@ -23,25 +23,30 @@ preprocessed_df = preprocessed_df[:, 3:end]
 
 preprocessed_df = filter(row -> !all(ismissing, row[Not(covariates_list_new_agegroups)]), preprocessed_df)
 
-sim_output = LTA.create_sim_mod_data(preprocessed_df; covs=covariates_list_new_agegroups, bins=String[], ordinals=symptoms_list_ordinal, conts=String[], visits=String[], labels=["pcc_" * string(timepoints) * "months_sym_" for timepoints in collect(6:6:30)], n_states=n_states, covariate_tup=(initial=covariates_list_new_agegroups, trans=covariates_list_new_agegroups, em=[]), sim_no=sim_no, comments="")
+sim_output = LTA.create_sim_mod_data(preprocessed_df; covs=covariates_list_new_agegroups, bins=symptoms_list_binary, ordinals=symptoms_list_ordinal, conts=String[], visits=String[], labels=["pcc_" * string(timepoints) * "months_sym_" for timepoints in collect(6:6:30)], n_states=n_states, covariate_tup=(initial=covariates_list_new_agegroups, trans=covariates_list_new_agegroups, em=[]), sim_no=sim_no, comments="")
 save("outputs/" * sim_no * "/simulation/sim_output.jld2", "sim_output", sim_output)
 
 ############ ESTIMATION #############
 
-estimation_output = LTA.run_estimation(sim_output; est_seed=1,
+est_file = "outputs/" * sim_no * "/results/estimates/est_output.jld2"
+if isfile(est_file)
+    estimation_output = load(est_file, "estimation_output")
+else
+    println("Estimating")
+    estimation_output = LTA.run_estimation(sim_output; est_seed=1,
     # meth = "GradientDescent",
     meth="BFGS",
     n_starts=20,
     iterations=500)
 
-save("outputs/" * sim_no * "/results/estimates/est_output.jld2", "estimation_output", estimation_output)
+    save(est_file, "estimation_output", estimation_output)
+end
 
-# estimation_output = load("outputs/" * sim_no * "/results/estimates/est_output.jld2", "estimation_output")
 println("Iterations limit reached: ", count(estimation_output.iteration_limit_reached), "/", length(estimation_output.iteration_limit_reached))
 
 mkpath("outputs/" * sim_no * "/results/plots")
 
-train_sim_output, sim_params, sim_hyper = LTA.unpack(estimation_output)
+sim_output, sim_params, sim_hyper = LTA.unpack(estimation_output)
 covariate_idx = LTA.convert_covariate_2_df_indices(
     sim_params.covariate_mat_headers,
     sim_hyper.covariate_tup
@@ -49,35 +54,36 @@ covariate_idx = LTA.convert_covariate_2_df_indices(
 
 best_model_params = LTA.get_model_params(estimation_output, type="best_fitted")
 
-fig_ord = LTA.plot_ordinal_heatmaps(best_model_params;
-    ordinal_labels=symptoms_list_ordinal,
-    category_labels=["0: not present", "1: little", "2: strong"])
-LTA.savefig_auto(fig_ord, "outputs/" * sim_no * "/results/plots/emission_matrix_ordinal.png")
+# Ensemble-based uncertainty quantification
+# the ensemble is computed once, saved (reused by evaluations/compare_transition_uncertainty.jl) and passed on
+select_function=LTA.select_params
 
-fig_ord_time = LTA.compare_estimation_2_data_fup(estimation_output; T=5, observation_type="ordinal",
-    symptom_names=symptoms_list_ordinal, category_labels=["0: not present", "1: little", "2: strong"])
-LTA.savefig_auto(fig_ord_time, "outputs/" * sim_no * "/results/plots/compare_est_2_data_ordinal.png")
+kept_file = "outputs/" * sim_no * "/results/estimates/kept_params_" * string(nameof(select_function)) * ".jld2"
+if isfile(kept_file)
+    kept_params = load(kept_file, "kept_params")
+else
+    println("Selecting parameters")
+    kept_params = LTA.get_ensemble_params(estimation_output; T=5, select_function=select_function)
+    save(kept_file, "kept_params", kept_params)
+end
+
+if !isempty(symptoms_list_ordinal)
+    fig_ord = LTA.plot_ordinal_heatmaps(best_model_params;
+        ordinal_labels=symptoms_list_ordinal,
+        category_labels=["0: not present", "1: little", "2: strong"])
+    LTA.savefig_auto(fig_ord, "outputs/" * sim_no * "/results/plots/emission_matrix_ordinal.png")
+
+    fig_ord_time = LTA.compare_estimation_2_data_fup(estimation_output; T=5, observation_type="ordinal",
+        symptom_names=symptoms_list_ordinal, category_labels=["0: not present", "1: little", "2: strong"])
+    LTA.savefig_auto(fig_ord_time, "outputs/" * sim_no * "/results/plots/compare_est_2_data_ordinal.png")
+
+    fig = LTA.ensemble_uq_monthly_return_traces(estimation_output; T=5, symptom_names=symptoms_list_ordinal,
+        observation_type="ordinal", kept_params=kept_params)
+    LTA.savefig_auto(fig, "outputs/" * sim_no * "/results/plots/ensemble_uq_ordinal.png")
+end
 
 waterfall = LTA.waterfall_plot(estimation_output)
 LTA.savefig_auto(waterfall, "outputs/" * sim_no * "/results/plots/waterfall.png")
-
-range = LTA.extract_rtrans_hist(best_model_params.rho_trans, sim_params.covariate_mat)
-range = LTA.extract_rtrans_range(best_model_params.rho_trans, sim_params.covariate_mat)
-
-fig4 = LTA.plot_transition_matrices(best_model_params.beta_transition, range)
-LTA.savefig_auto(fig4, "outputs/" * sim_no * "/results/plots/transition_matrices_covs_test.png")
-
-fig5 = LTA.plot_initial_probs(best_model_params.beta_initial, range)
-LTA.savefig_auto(fig5, "outputs/" * sim_no * "/results/plots/initial_probs_covs.png")
-
-# Ensemble-based uncertainty quantification
-# the ensemble is computed once, saved (reused by evaluations/compare_transition_uncertainty.jl) and passed on
-kept_params = LTA.get_ensemble_params(estimation_output; T=5, select_function=LTA.select_params_with_missingness)
-save("outputs/" * sim_no * "/results/estimates/kept_params_select_params_with_missingness.jld2", "kept_params", kept_params)
-
-fig = LTA.ensemble_uq_monthly_return_traces(estimation_output; T=5, symptom_names=symptoms_list_ordinal,
-    observation_type="ordinal", kept_params=kept_params)
-LTA.savefig_auto(fig, "outputs/" * sim_no * "/results/plots/ensemble_uq_ordinal.png")
 
 fig = LTA.estimated_states_over_time(estimation_output; T=5, type="best_fitted", n_states=n_states)
 Plots.savefig(fig, "outputs/" * sim_no * "/results/plots/estimated_states_over_time.png")
