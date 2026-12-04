@@ -69,7 +69,18 @@ J_full = n_categories(make_sim(prepare(combined_all), first(n_state_list), "cv_c
 make_fit_plots = true   # the plots of LTA_DigiHero.jl for every (n_states, fold) fit
 category_labels = ["0: not present", "1: little", "2: strong"]
 
-function plot_fit(estimation_output, plot_dir::String, n_states::Int)
+function plot_fit(estimation_output, plot_dir::String, n_states::Int, test_sim::LTA.SimulationOutput)
+    kept_file = plot_dir * "../kept_params.jld2"
+    if isfile(kept_file)
+        saved = load(kept_file)
+        kept_params = saved["kept_params"]
+        kept_sim_props = get(saved, "kept_sim_props", nothing)   # older files: simulate again in the plot
+    else
+        println("Selecting parameters")
+        ensemble = LTA.get_ensemble_params(estimation_output; T=5)
+        kept_params, kept_sim_props = ensemble.params, ensemble.sim_props
+        save(kept_file, "kept_params", kept_params, "kept_sim_props", kept_sim_props)
+    end
     mkpath(plot_dir)
     _, sim_params, _ = LTA.unpack(estimation_output)
     best_model_params = LTA.get_model_params(estimation_output, type="best_fitted")
@@ -91,8 +102,8 @@ function plot_fit(estimation_output, plot_dir::String, n_states::Int)
         plot_dir * "initial_probs_covs.png")
 
     fig_uq = LTA.ensemble_uq_monthly_return_traces(estimation_output; T=5,
-        symptom_names=symptoms_list_ordinal, observation_type="ordinal")
-    LTA.savefig_auto(fig_uq, plot_dir * "ensemble_uq_ordinal.png")
+        symptom_names=symptoms_list_ordinal, observation_type="ordinal", true_observations=test_sim.observations)
+    LTA.savefig_auto(fig_uq, plot_dir * "ensemble_uq_test_ordinal.png")
 
     fig_states = LTA.estimated_states_over_time(estimation_output; T=5, type="best_fitted", n_states=n_states)
     Plots.savefig(fig_states, plot_dir * "estimated_states_over_time.png")
@@ -110,7 +121,7 @@ for n_states in n_state_list, k in fold_list
     @assert n_categories(train_sim) == n_categories(test_sim) == J_full "Fold $k does not contain all $J_full categories"
 
     # reuse finished fits, so an interrupted run can be restarted
-    est_file = out_dir * string(n_states, "states_fold", k, ".jld2")
+    est_file = out_dir * string(n_states, "states/fold", k, "/estimation_output.jld2")
     if isfile(est_file)
         estimation_output = load(est_file, "estimation_output")
     else
@@ -119,7 +130,7 @@ for n_states in n_state_list, k in fold_list
             n_starts=n_starts, iterations=iterations)
         save(est_file, "estimation_output", estimation_output)
     end
-    make_fit_plots && plot_fit(estimation_output, out_dir * string(n_states, "states/fold", k, "/plots/"), n_states)
+    make_fit_plots && plot_fit(estimation_output, out_dir * string(n_states, "states/fold", k, "/plots/"), n_states, test_sim)
 
     best_params = LTA.get_model_params(estimation_output, type="best_fitted")
     params_vec = LTA.model_params_2_param_vec(best_params)

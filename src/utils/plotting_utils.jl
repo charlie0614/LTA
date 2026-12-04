@@ -1683,43 +1683,10 @@ function ensemble_sim_props(est_output::EstimationOutput, sim::SimulationOutput)
     return get_ordinal_proportions(obs, est_output.sim_output.sim_params.sim_hyper.n_obs_tup.ordinal_categories)
 end
 
-function select_params(model_params,
-    est_output::EstimationOutput;
-    T::Integer=5)
-    kept_params = []
-    kept_sim_props = []
-    for multistart in 1:length(model_params)
-        for params in model_params[multistart]
-            x = 0
-            sim_props = nothing
-            lkl_obs = lkl_func(; model_params=params, sim_output=est_output.sim_output)
-            for seed in 1:100
-                estimated_sim_output = run_simulation_from_model_params(
-                    est_output;
-                    simulation_seed=seed,
-                    T=T,
-                    model_params=params
-                )
-                seed == 1 && (sim_props = ensemble_sim_props(est_output, estimated_sim_output))
-                lkl = lkl_func(; model_params=params, sim_output=estimated_sim_output)
-                if lkl > lkl_obs
-                    x += 1
-                end
-            end
-            p = (1 + x) / 101
-            if p > 0.05
-                push!(kept_params, params)
-                push!(kept_sim_props, sim_props)
-            end
-        end
-    end
-    return (params=kept_params, sim_props=kept_sim_props)
-end
-
 # Same as select_params, but the simulated data get the missingness pattern of the observed
 # data (-1 where the observed data are missing). Otherwise the simulated data are complete,
 # their NLL is always larger than the NLL of the observed data, and every parameter set is kept.
-function select_params_with_missingness(model_params,
+function select_params(model_params,
     est_output::EstimationOutput;
     T::Integer=5)
     observed = est_output.sim_output.observations
@@ -1765,8 +1732,7 @@ end
 # simulation (pass as kept_sim_props to ensemble_uq_monthly_return_traces).
 function get_ensemble_params(
     est_output::EstimationOutput;
-    T::Integer=5,
-    select_function=select_params   # or select_params_with_missingness
+    T::Integer=5
 )
     all_params = est_output.all_model_params
     n_starts = length(all_params)
@@ -1779,14 +1745,12 @@ function get_ensemble_params(
     end
 
     kept_params_tasks = map(start_chunks_idx) do chunk_idx
-        Threads.@spawn select_function(all_params[chunk_idx], est_output; T=T)
+        Threads.@spawn select_params(all_params[chunk_idx], est_output; T=T)
     end
     kept = fetch.(kept_params_tasks)
 
     kept_params_list = reduce(vcat, [k.params for k in kept])
     kept_sim_props = reduce(vcat, [k.sim_props for k in kept])
-    println("Ensemble UQ (", select_function, "): kept ", length(kept_params_list), " of ",
-        sum(length.(all_params)), " parameter sets")
 
     return (params=kept_params_list, sim_props=kept_sim_props)
 end
@@ -1799,21 +1763,15 @@ function ensemble_uq_monthly_return_traces(
     symptom_names::Union{Nothing,Vector{<:AbstractString}}=nothing,
     category_labels::Union{Nothing,Vector{<:AbstractString}}=nothing,
     quantile::Float64=0.05,
-    select_function=select_params,   # or select_params_with_missingness
-    kept_params=nothing,             # get_ensemble_params(...).params; skips the selection
-    kept_sim_props=nothing           # get_ensemble_params(...).sim_props; skips the simulations (ordinal)
+    kept_params=kept_params,             # get_ensemble_params(...).params; skips the selection
+    kept_sim_props=nothing,          # get_ensemble_params(...).sim_props; skips the simulations (ordinal)
+    true_observations=nothing
 )
-    if isnothing(kept_params)
-        ensemble = get_ensemble_params(est_output; T=T, select_function=select_function)
-        kept_params_list, kept_sim_props = ensemble.params, ensemble.sim_props
-    else
-        kept_params_list = kept_params
-    end
 
     # ordinal: J lines per symptom, so work on the S × T × J proportions directly
     if observation_type == "ordinal"
         J = est_output.sim_output.sim_params.sim_hyper.n_obs_tup.ordinal_categories
-        true_props = get_ordinal_proportions(est_output.sim_output.observations.ordinal_observations, J)
+        true_props = get_ordinal_proportions(true_observations.ordinal_observations, J)
         # proportions of the seed-1 simulations from the selection, otherwise simulate again
         sim_props = !isnothing(kept_sim_props) ? kept_sim_props : [get_ordinal_proportions(
             run_simulation_from_model_params(
@@ -1821,7 +1779,7 @@ function ensemble_uq_monthly_return_traces(
                 simulation_seed=1,
                 T=T,
                 model_params=params
-            ).observations.ordinal_observations, J) for params in kept_params_list]
+            ).observations.ordinal_observations, J) for params in kept_params]
 
         median_props, lower_props, upper_props = summarize_ordinal_sims(sim_props; q=quantile)
         return plot_ordinal_median_and_CI(median_props, lower_props, upper_props, true_props;
@@ -1830,7 +1788,7 @@ function ensemble_uq_monthly_return_traces(
 
     sim_plots = [Vector{Any}() for _ in 1:length(symptom_names)]
     true_plots = [Vector{Any}() for _ in 1:length(symptom_names)]
-    for params in kept_params_list
+    for params in kept_params
 
         # for simulation_seed in 1:10
         estimated_sim_output = run_simulation_from_model_params(
@@ -1843,12 +1801,12 @@ function ensemble_uq_monthly_return_traces(
         fig = if observation_type == "bernoulli"
             # proportions over time (S × T expected after _symptom_time)
             estimated_props = get_binary_proportions(estimated_sim_output.observations.bernoulli_observations)
-            true_props = get_binary_proportions(est_output.sim_output.observations.bernoulli_observations)
+            true_props = get_binary_proportions(true_observations.bernoulli_observations)
             create_bernoulli_proportion_plot_monthly(estimated_props, true_props; symptom_names=symptom_names)
         elseif observation_type == "gaussian"
             # per-time means (one subplot per symptom)
             est_gauss = estimated_sim_output.observations.gaussian_observations
-            true_gauss = est_output.sim_output.observations.gaussian_observations
+            true_gauss = true_observations.gaussian_observations
             create_gaussian_mean_plot(est_gauss, true_gauss; symptom_names=symptom_names)
 
         else
@@ -2216,7 +2174,7 @@ function match_states(cost::Matrix{Float64})
     improved = true
     while improved
         improved = false
-        for a in 1:S-1, b in a+1:S
+        for a in 1:(S-1), b in (a+1):S
             if cost[a, perm[b]] + cost[b, perm[a]] < cost[a, perm[a]] + cost[b, perm[b]]
                 perm[a], perm[b] = perm[b], perm[a]
                 improved = true
