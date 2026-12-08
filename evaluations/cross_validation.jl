@@ -184,6 +184,8 @@ end
 
 result_dir = out_dir * "fold_results/"
 mkpath(result_dir)
+prediction_dir = out_dir * "patient_predictions/"   # patient_predictions per fit, for cv_model_selection.jl
+mkpath(prediction_dir)
 
 for n_states in n_state_list, k in fold_list
     sim_no = string("cross_validation/", n_states, "states/fold", k)
