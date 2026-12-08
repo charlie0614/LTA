@@ -1,8 +1,8 @@
 # Model selection from the K-fold cross validation.
 #
 # Run after all jobs of evaluations/cross_validation.jl are done. Reads the per-fit
-# results from <out_dir>/fold_results/ and writes cv_folds.csv, cv_summary.csv,
-# cv_nll_total.png and cv_nll_per_patient.png to <out_dir>.
+# results from <out_dir>/fold_results/ and <out_dir>/patient_predictions/ and writes
+# cv_folds.csv, cv_summary.csv and the model selection plots to <out_dir>.
 
 using CSV
 using DataFrames
@@ -14,7 +14,7 @@ out_dir = "outputs/2026_07_20/cross_validation/"   # same as in cross_validation
 ######### COLLECT RESULTS ##########
 
 result_files = filter(f -> endswith(f, ".csv"), readdir(out_dir * "fold_results/", join=true))
-results = sort(reduce(vcat, CSV.read.(result_files, DataFrame)), [:n_states, :fold])
+results = sort(reduce(vcat, CSV.read.(result_files, DataFrame); cols=:union), [:n_states, :fold])   # :union: older results have no share columns
 CSV.write(out_dir * "cv_folds.csv", results)
 
 # the summed held-out NLL is only comparable when every patient was held out once,
@@ -32,6 +32,16 @@ cv_summary = combine(groupby(results, :n_states),
     :nll_test => sum => :nll_test_total,
     [:nll_test, :n_test] => ((l, n) -> sum(l) / sum(n)) => :nll_test_per_patient,
     [:nll_test, :n_test] => ((l, n) -> std(l ./ n)) => :sd_across_folds)
+
+# predicted vs observed shares of the held-out folds (see share_error in cross_validation.jl), mean over folds
+has_shares = "share_mae" in names(results)
+if has_shares
+    shares = combine(groupby(results, :n_states),
+        :share_mae => (x -> mean(skipmissing(x))) => :share_mae,
+        :share_mae => (x -> std(skipmissing(x))) => :share_mae_sd,
+        :share_coverage => (x -> mean(skipmissing(x))) => :share_coverage)
+    cv_summary = innerjoin(cv_summary, shares, on=:n_states)
+end
 CSV.write(out_dir * "cv_summary.csv", cv_summary)
 println(cv_summary)
 
@@ -39,8 +49,8 @@ println(cv_summary)
 
 xaxis = PlotlyJS.attr(title="Number of states", tickmode="linear", dtick=1)
 
-# total held-out NLL, same as test_nll.png from the prediction check
-p_total = PlotlyJS.plot(PlotlyJS.bar(x=cv_summary.n_states, y=cv_summary.nll_test_total),
+# total held-out NLL. Line instead of bars: bars start at 0, so the small differences would not be visible
+p_total = PlotlyJS.plot(PlotlyJS.scatter(x=cv_summary.n_states, y=cv_summary.nll_test_total, mode="lines+markers"),
     PlotlyJS.Layout(title="$n_folds-fold cross validation", xaxis=xaxis,
         yaxis=PlotlyJS.attr(title="Held-out NLL (sum over folds)"), width=800, height=500))
 PlotlyJS.savefig(p_total, out_dir * "cv_nll_total.png", width=800, height=500)
@@ -64,3 +74,72 @@ push!(traces, PlotlyJS.scatter(x=cv_summary.n_states, y=cv_summary.nll_test_per_
 p_pp = PlotlyJS.plot(traces, PlotlyJS.Layout(title="$n_folds-fold cross validation",
     xaxis=xaxis, yaxis=PlotlyJS.attr(title="NLL per patient"), width=900, height=500))
 PlotlyJS.savefig(p_pp, out_dir * "cv_nll_per_patient.png", width=900, height=500)
+
+# shares: mean absolute error in percentage points (mean ± sd over folds), coverage of the ensemble band
+if has_shares
+    p_mae = PlotlyJS.plot(PlotlyJS.scatter(x=cv_summary.n_states, y=100 .* cv_summary.share_mae,
+            error_y=PlotlyJS.attr(type="data", array=100 .* cv_summary.share_mae_sd, visible=true),
+            mode="lines+markers"),
+        PlotlyJS.Layout(title="$n_folds-fold cross validation: predicted vs observed shares", xaxis=xaxis,
+            yaxis=PlotlyJS.attr(title="Mean absolute error (percentage points)"), width=800, height=500))
+    PlotlyJS.savefig(p_mae, out_dir * "cv_share_error.png", width=800, height=500)
+
+    p_cov = PlotlyJS.plot(PlotlyJS.scatter(x=cv_summary.n_states, y=100 .* cv_summary.share_coverage,
+            mode="lines+markers"),
+        PlotlyJS.Layout(title="$n_folds-fold cross validation: observed shares inside the ensemble band", xaxis=xaxis,
+            yaxis=PlotlyJS.attr(title="Coverage (%)", range=[0, 100]), width=800, height=500))
+    PlotlyJS.savefig(p_cov, out_dir * "cv_share_coverage.png", width=800, height=500)
+end
+
+######### PATIENT LEVEL ##########
+# predictions from covariates and visit only (see patient_predictions in cross_validation.jl)
+
+min_answers = 10   # patients with fewer answered questions are left out of the box plot (too noisy)
+
+# ROC: for every threshold, which share of the positives / negatives has a score above it
+function roc_curve(score, positive)
+    thresholds = [Inf; sort(unique(score), rev=true)]
+    tpr = [mean(score[positive] .>= th) for th in thresholds]    # true positive rate
+    fpr = [mean(score[.!positive] .>= th) for th in thresholds]  # false positive rate
+    return fpr, tpr
+end
+
+prediction_files = filter(f -> endswith(f, ".csv"), readdir(out_dir * "patient_predictions/", join=true))
+if !isempty(prediction_files)
+    predictions = reduce(vcat, CSV.read.(prediction_files, DataFrame))
+    predictions = predictions[in(cv_summary.n_states).(predictions.n_states), :]   # complete numbers of states only
+    state_list = sort(unique(predictions.n_states))
+
+    # box plot: % of the patient's answers where the simulated answer = the observed answer
+    per_patient = combine(groupby(predictions, [:n_states, :fold, :patient]),
+        :sim_hit => mean => :hit_rate, nrow => :n_answers)
+    println("Box plot: left out ", sum(per_patient.n_answers .< min_answers), " of ", nrow(per_patient),
+        " patients (summed over models) with fewer than $min_answers answers")
+    per_patient = per_patient[per_patient.n_answers .>= min_answers, :]
+    p_box = PlotlyJS.plot([PlotlyJS.box(y=100 .* per_patient.hit_rate[per_patient.n_states .== s], name=string(s))
+                           for s in state_list],
+        PlotlyJS.Layout(title="$n_folds-fold cross validation: simulated vs observed answers per patient",
+            xaxis=xaxis, yaxis=PlotlyJS.attr(title="Answers right per patient (%)"), showlegend=false,
+            width=900, height=500))
+    PlotlyJS.savefig(p_box, out_dir * "cv_patient_hits.png", width=900, height=500)
+
+    # ROC: symptom present (answer 1 or 2) vs absent (0), score = predicted probability of not 0
+    roc_traces = PlotlyJS.GenericTrace[PlotlyJS.scatter(x=[0, 1], y=[0, 1], mode="lines",
+        line=PlotlyJS.attr(dash="dash", color="gray"), name="chance")]
+    for s in state_list
+        r = predictions[predictions.n_states .== s, :]
+        fpr, tpr = roc_curve(1 .- r.p0, r.observed .>= 1)
+        push!(roc_traces, PlotlyJS.scatter(x=fpr, y=tpr, mode="lines", name="$s states"))
+    end
+    p_roc = PlotlyJS.plot(roc_traces,
+        PlotlyJS.Layout(title="$n_folds-fold cross validation: symptom present vs absent",
+            xaxis=PlotlyJS.attr(title="False positive rate"), yaxis=PlotlyJS.attr(title="True positive rate"),
+            width=700, height=600))
+    PlotlyJS.savefig(p_roc, out_dir * "cv_roc_present.png", width=700, height=600)
+
+    # summary: mean % hits over patients per number of states
+    patient_summary = combine(groupby(per_patient, :n_states), :hit_rate => mean => :patient_hit_rate)
+    cv_summary = innerjoin(cv_summary, patient_summary, on=:n_states)
+    CSV.write(out_dir * "cv_summary.csv", cv_summary)
+    println(cv_summary)
+end
