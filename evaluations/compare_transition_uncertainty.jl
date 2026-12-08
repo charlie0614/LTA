@@ -8,7 +8,6 @@
 #   ≈ 0   -> flat: the data cannot pin this combination of parameters down
 #   < 0   -> not a minimum
 # If the ordinal data carry more information, the ordinal eigenvalues should be larger.
-# For the flattest directions we look at which parameters are involved 
 # (initial / transition).
 
 include("../src/LTA.jl")
@@ -84,15 +83,3 @@ p_spectrum = PlotlyJS.plot(traces,
         xaxis=PlotlyJS.attr(title="Eigenvalue number (smallest first)"),
         yaxis=PlotlyJS.attr(title="|Eigenvalue|", type="log")))
 PlotlyJS.savefig(p_spectrum, out_dir * "eigenvalues.png", width=900, height=500)
-
-# per fit, 10 flattest directions: share of each parameter group in the eigenvector (squared entries sum to 1)
-flattest = 1:10
-for name in keys(runs)
-    r = results[name]
-    p_groups = PlotlyJS.plot([PlotlyJS.bar(x=collect(flattest), y=[sum(r.eigenvectors[r.groups .== g, i] .^ 2) for i in flattest], name=g)
-                              for g in unique(r.groups)],
-        PlotlyJS.Layout(barmode="stack", title="Parameters in the flattest directions, $name, $n_states states",
-            xaxis=PlotlyJS.attr(title="Eigenvalue number (smallest first)", dtick=1),
-            yaxis=PlotlyJS.attr(title="Share of the direction")))
-    PlotlyJS.savefig(p_groups, out_dir * "flattest_directions_$name.png", width=900, height=500)
-end
