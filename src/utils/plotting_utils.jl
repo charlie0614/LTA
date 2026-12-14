@@ -2086,6 +2086,114 @@ function plot_ordinal_heatmaps(
     return fig
 end
 
+# Same as plot_ordinal_heatmaps, but in one heatmap: per state the levels side by side
+# (one colour per level, e.g. yellow = little, red = strong), a thin line between the states.
+function plot_ordinal_heatmap_combined(
+    model_params::NamedTuple;
+    ordinal_labels=nothing,
+    category_labels=nothing,
+    state_labels=nothing,
+    levels=nothing,                       # default: skip category 1 (= 1 - sum of the others)
+    level_colors=["#E08A00", "#B71C1C"]   # one colour per plotted level
+)
+    ord_probs = get_ordinal_probs(model_params.emissions.beta_ordinal)   # S × M × J
+    S, M, J = size(ord_probs)
+    ordinal_labels = isnothing(ordinal_labels) ? ["Ordinal $m" for m in 1:M] : string.(ordinal_labels)
+    category_labels = isnothing(category_labels) ? string.(0:(J-1)) : string.(category_labels)
+    state_labels = isnothing(state_labels) ? ["S$s" for s in 1:S] : string.(state_labels)
+    levels = isnothing(levels) ? collect(2:J) : levels
+    L = length(levels)
+
+    n_cols = S * L                                # L columns per state
+    col(s, i) = (s - 1) * L + i                   # column of state s, level i
+
+    traces = map(enumerate(levels)) do (i, j)
+        z = fill(NaN, M, n_cols)                  # NaN = empty (columns of the other levels)
+        for s in 1:S
+            z[:, col(s, i)] = ord_probs[s, :, j]
+        end
+        PlotlyJS.heatmap(
+            z=z, x=1:n_cols, y=ordinal_labels,
+            colorscale=[[0, "white"], [1, level_colors[i]]],
+            zmin=0, zmax=1,
+            name=category_labels[j], hoverongaps=false,
+            colorbar=attr(title=attr(text=category_labels[j], side="top"), x=1.01 + 0.08 * (i - 1), xanchor="left",
+                y=0.5, len=0.5, thickness=12)
+        )
+    end
+
+    layout = PlotlyJS.Layout(
+        xaxis=attr(tickvals=[(col(s, 1) + col(s, L)) / 2 for s in 1:S], ticktext=state_labels,
+            showgrid=false, zeroline=false),
+        yaxis=attr(autorange="reversed", showgrid=false),   # first symptom on top
+        plot_bgcolor="white",
+        # thin line between the states
+        shapes=[attr(type="line", xref="x", yref="paper", x0=s * L + 0.5, x1=s * L + 0.5, y0=0, y1=1,
+            line=attr(color="#555555", width=1)) for s in 1:(S-1)],
+        width=300 + 45 * n_cols + 100 * L, height=150 + 25 * M
+    )
+    return PlotlyJS.plot(collect(traces), layout)
+end
+
+# Emissions as a bubble grid (symptoms × states), one circle per cell:
+#   circle diameter = P(symptom present) = 1 - P(0)
+#   colour      = share of the highest category ("strong") among those with the symptom, yellow -> red
+function plot_ordinal_bubbles(
+    model_params::NamedTuple;
+    ordinal_labels=nothing,
+    state_labels=nothing,
+    colors=["#FFD54F", "#F57C00", "#C62828", "#4A0000"],   # share strong = 0 -> 1 (evenly spaced)
+    max_size=26                           # circle diameter in px at P(present) = 1
+)
+    ord_probs = get_ordinal_probs(model_params.emissions.beta_ordinal)   # S × M × J
+    S, M, J = size(ord_probs)
+    ordinal_labels = isnothing(ordinal_labels) ? ["Ordinal $m" for m in 1:M] : string.(ordinal_labels)
+    state_labels = isnothing(state_labels) ? ["S$s" for s in 1:S] : string.(state_labels)
+
+    present =1 .- ord_probs[:, :, 1]                          # S × M
+    strong_share = ord_probs[:, :, J] ./ max.(present, eps())  # S × M
+    diameter(p) = max_size * p                                 # diameter proportional to the probability
+
+    cells = [(s, m) for s in 1:S for m in 1:M]
+    bubbles = PlotlyJS.scatter(
+        x=[state_labels[s] for (s, m) in cells], y=[ordinal_labels[m] for (s, m) in cells],
+        mode="markers", showlegend=false,
+        marker=attr(size=[diameter(present[s, m]) for (s, m) in cells],
+            color=[strong_share[s, m] for (s, m) in cells],
+            colorscale=[[(k - 1) / (length(colors) - 1), c] for (k, c) in enumerate(colors)], cmin=0, cmax=1,
+            line=attr(width=0),
+            colorbar=attr(x=1.02, xanchor="left", y=0.93, yanchor="top", len=0.4, thickness=12)),
+        text=["P(present) = $(round(present[s, m], digits=2))<br>share strong = $(round(strong_share[s, m], digits=2))"
+              for (s, m) in cells],
+        hoverinfo="text+x+y")
+
+    # size legend right of the plot, below the colour bar: circles in exactly the bubble sizes
+    # (legend symbols in plotly have a maximum size, so they are drawn as shapes in pixels)
+    legend_x = 1.05
+    legend_probs = [0.25, 0.5, 1.0]
+    legend_y = [0.425, 0.38, 0.335]   # evenly spaced labels (circle and label share the centre)
+    size_circles = [attr(type="circle", xref="paper", yref="paper", xsizemode="pixel", ysizemode="pixel",
+        xanchor=legend_x, yanchor=y, x0=-diameter(p) / 2, x1=diameter(p) / 2, y0=-diameter(p) / 2, y1=diameter(p) / 2,
+        fillcolor="#999999", line=attr(width=0)) for (p, y) in zip(legend_probs, legend_y)]
+    annotations = [
+        attr(text="share strong<br>among present", xref="paper", yref="paper", x=1.02, y=0.95,
+            xanchor="left", yanchor="bottom", showarrow=false, align="left");
+        attr(text="P(present)", xref="paper", yref="paper", x=1.02, y=0.45,
+            xanchor="left", yanchor="bottom", showarrow=false);
+        [attr(text=string(p), xref="paper", yref="paper", x=legend_x, y=y, xshift=max_size / 2 + 10,
+            xanchor="left", yanchor="middle", showarrow=false) for (p, y) in zip(legend_probs, legend_y)]]
+
+    layout = PlotlyJS.Layout(
+        xaxis=attr(categoryorder="array", categoryarray=state_labels, showgrid=false, zeroline=false),
+        yaxis=attr(autorange="reversed", showgrid=false, zeroline=false),   # first symptom on top
+        plot_bgcolor="white",
+        shapes=size_circles, annotations=annotations,
+        margin=attr(r=170),
+        width=420 + 55 * S, height=150 + 28 * M
+    )
+    return PlotlyJS.plot(bubbles, layout)
+end
+
 
 # one title per covariate combination (row of covariates), e.g. "female, 35-59, no comorbidity"
 function covariate_profile_titles(covariates::DataFrame)

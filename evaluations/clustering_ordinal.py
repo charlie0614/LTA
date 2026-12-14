@@ -4,6 +4,8 @@ from scipy.spatial.distance import pdist, squareform
 import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.colors import LinearSegmentedColormap
+from matplotlib.transforms import Bbox
+from sklearn.decomposition import PCA
 
 
 # symptoms = ["abdomen_pain",
@@ -206,3 +208,116 @@ fig.tight_layout()
 
 plt.savefig("outputs/2026_07_20/clustering_ordinal.png",
             bbox_inches='tight', dpi=300)
+
+# PCA of the states as a second visualization of the clustering.
+# Each state is described by P(X >= k) per symptom (k = 1, 2): the Wasserstein distance used
+# above is the sum of the absolute differences of exactly these cumulative probabilities,
+# so states that are far apart for the clustering are also far apart here.
+cumulative = np.cumsum(state_feature_matrix[:, ::-1, :], axis=1)[:, ::-1, :]   # P(X >= k), k = 0..J-1
+pca_features = cumulative[:, 1:, :].reshape(len(state_labels), -1)            # without P(X >= 0) = 1
+
+pca = PCA()
+pca_scores = pca.fit_transform(pca_features)          # coordinates on all components (only PC1, PC2 plotted)
+
+# states at (almost) the same position get one common label
+merge_dist = 0.02 * np.ptp(pca_scores[:, 0])
+groups = []
+for i in range(len(state_labels)):
+    for group in groups:
+        if np.linalg.norm(pca_scores[i, :2] - pca_scores[group[0], :2]) < merge_dist:
+            group.append(i)
+            break
+    else:
+        groups.append([i])
+
+
+# representative states: their emission profile is shown as a strip inside the map
+representatives = ["M3_S1", "M9_S0", "M10_S9", "M6_S3", "M5_S0", "M9_S7", "M8_S1"]
+
+
+def profile_strip(p_little, p_strong):
+    """Emission profile as a 2 × n_symptoms image (exact probabilities, as in the heatmaps):
+    top row P(little) white -> yellow, bottom row P(strong) white -> red."""
+    rows = [LinearSegmentedColormap.from_list("", ["white", color])(p)[:, :3]
+            for color, p in zip(level_colors, (p_little, p_strong))]
+    return np.stack(rows)
+
+
+fig_pca, ax_pca = plt.subplots(figsize=(15, 10))
+points = pca_scores[:, :2]
+ax_pca.scatter(points[:, 0], points[:, 1], color="#053D73", s=40, zorder=3)
+x_range, y_range = np.ptp(points[:, 0]), np.ptp(points[:, 1])
+ax_pca.set_xlim(points[:, 0].min() - 0.05 * x_range, points[:, 0].max() + 0.30 * x_range)   # room for labels / strips
+ax_pca.set_ylim(points[:, 1].min() - 0.12 * y_range, points[:, 1].max() + 0.12 * y_range)
+ax_pca.tick_params(labelsize=12)
+ax_pca.set_xlabel(f"PC1", fontsize=14)
+ax_pca.set_ylabel(f"PC2", fontsize=14)
+ax_pca.set_title("States of all models (PCA of the emission probabilities)", fontsize=15)
+
+# Labels and strips are placed where they cover nothing: taken holds the pixel boxes of
+# everything drawn so far (labels, colour scales, strips).
+renderer = fig_pca.canvas.get_renderer()
+point_px = ax_pca.transData.transform(points)
+taken = []
+
+
+def is_free(box, own=()):
+    """box overlaps nothing drawn so far and covers no point (except the points in own)"""
+    return (not any(box.overlaps(b) for b in taken)
+            and not any(box.padded(5).contains(px, py) for k, (px, py) in enumerate(point_px) if k not in own))
+
+
+# labels: right of the point, left of it, then step by step further up / down (with a line to the point);
+# if nothing is free, right of the point (last offset)
+offsets = [(8, 0), (-8, 0)] + [(dx, 16 * step * sign) for step in range(1, 5) for sign in (1, -1) for dx in (8, -8)]
+offsets.append((8, 0))
+for group in groups:
+    names = [state_labels[i] for i in group]
+    label = "\n".join(", ".join(names[k:k + 3]) for k in range(0, len(names), 3))   # at most 3 states per line
+    # anchor: the dot of the group closest to the group's centre (so a connecting line ends at a dot)
+    anchor = min(points[group], key=lambda p: np.linalg.norm(p - points[group].mean(axis=0)))
+    for n, (dx, dy) in enumerate(offsets):
+        text = ax_pca.annotate(label, anchor, xytext=(dx, dy), textcoords="offset points",
+                               fontsize=11, ha="left" if dx > 0 else "right", va="center",
+                               arrowprops=dict(arrowstyle="-", color="#999999", lw=0.7) if dy else None)
+        if is_free(text.get_window_extent(renderer), group) or n == len(offsets) - 1:
+            break
+        text.remove()
+    taken.append(text.get_window_extent(renderer))
+
+# colour scales of the strips (upper right)
+for k, (color, name) in enumerate(zip(level_colors, ["P(little)", "P(strong)"])):
+    cax = ax_pca.inset_axes([0.80, 0.95 - 0.08 * k, 0.17, 0.012])
+    cmap = LinearSegmentedColormap.from_list("", ["white", color])
+    fig_pca.colorbar(plt.cm.ScalarMappable(cmap=cmap, norm=plt.Normalize(0, 1)), cax=cax,
+                     orientation="horizontal", ticks=[0, 0.5, 1])
+    cax.set_title(name, fontsize=11, loc="left", pad=3)
+    cax.tick_params(labelsize=10)
+    taken.append(cax.get_tightbbox(renderer))
+
+# profiles of the representative states: each strip at the free spot closest to its point
+strip_w, strip_h = 0.20, 0.04           # in fractions of the map
+spots = [Bbox.from_bounds(fx, fy, strip_w, strip_h).transformed(ax_pca.transAxes)   # candidate spots in pixels
+         for fx in np.arange(0.01, 0.99 - strip_w, 0.01) for fy in np.arange(0.01, 0.99 - strip_h, 0.01)]
+for name in representatives:
+    i = state_labels.index(name)
+    px, py = point_px[i]
+    free = [s for s in spots if is_free(s.padded(4))]
+    if not free:
+        print(f"No free spot for the profile of {name}")
+        continue
+    strip = min(free, key=lambda s: np.hypot((s.x0 + s.x1) / 2 - px, (s.y0 + s.y1) / 2 - py))
+    taken.append(strip.padded(4))
+
+    ax_strip = ax_pca.inset_axes(strip.transformed(ax_pca.transAxes.inverted()).bounds)
+    ax_strip.imshow(profile_strip(state_feature_matrix[i, 1, :], state_feature_matrix[i, 2, :]),
+                    aspect="auto", interpolation="nearest")
+    ax_strip.set(xticks=[], yticks=[])
+    plt.setp(list(ax_strip.spines.values()), linewidth=0.6, color="#888888")
+
+    # line from the point to the closest point of the strip
+    line_end = ax_pca.transData.inverted().transform((np.clip(px, strip.x0, strip.x1), np.clip(py, strip.y0, strip.y1)))
+    ax_pca.plot([points[i, 0], line_end[0]], [points[i, 1], line_end[1]], color="#888888", linewidth=0.8, zorder=1)
+
+fig_pca.savefig("outputs/2026_07_20/clustering_ordinal_pca.png",
+                bbox_inches='tight', dpi=300)

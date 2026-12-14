@@ -7,6 +7,7 @@
 using CSV
 using DataFrames
 using Statistics
+using Distributions   # TDist for the paired t-test
 using PlotlyJS
 
 out_dir = "outputs/2026_07_20/cross_validation/"   # same as in cross_validation.jl
@@ -44,6 +45,25 @@ if has_shares
 end
 CSV.write(out_dir * "cv_summary.csv", cv_summary)
 println(cv_summary)
+
+######### PAIRED T-TEST: k vs k+1 STATES ##########
+
+# Per fold, k and k+1 states are evaluated on the same held-out patients, so the folds are paired:
+# d = NLL per patient with k states - NLL per patient with k+1 states (d > 0: k+1 states better).
+# One-sided paired t-test, H0: k+1 states are not better (mean(d) <= 0), H1: k+1 states are better (mean(d) > 0).
+# t = mean(d) / (sd(d) / sqrt(K)), K - 1 degrees of freedom, p = P(T >= t): right tail only, signed t.
+state_list = sort(unique(results.n_states))
+paired_tests = DataFrame()
+for (k, k_next) in zip(state_list[1:end-1], state_list[2:end])
+    a = sort(results[results.n_states .== k, :], :fold)
+    b = sort(results[results.n_states .== k_next, :], :fold)
+    d = a.nll_test .- b.nll_test
+    t = mean(d) / (std(d) / sqrt(length(d)))
+    push!(paired_tests, (step="$k → $k_next", mean_improvement=mean(d),
+        folds_better="$(count(>(0), d)) of $(length(d))", t=t, p_value=ccdf(TDist(length(d) - 1), t)))
+end
+CSV.write(out_dir * "cv_paired_tests.csv", paired_tests)
+println(paired_tests)
 
 ######### MODEL SELECTION PLOTS ##########
 
